@@ -1,0 +1,145 @@
+--- a/xkpi/override/i915/nmx_i915_vmap.c
++++ b/xkpi/override/i915/nmx_i915_vmap.c
+@@ -4,26 +4,112 @@
+  * nmx_fb_open() makes the buffer with the DRM client helpers and maps it with drm_client_buffer_vmap(). That call goes
+  * through the GEM object's drm_gem_object_funcs.vmap; i915's objects do not set one, so the helper answers EOPNOTSUPP
+  * (102 on macOS) and the display hand-over ends with "the scan-out buffer would not map (102)" and no framebuffer.
+- * This maps the object through i915's own pin_map, the way nmx_i915_tiled.c maps its Tile4 buffer.
++ *
++ * The bridge publishes the buffer as ONE physical range. The dumb buffer is system memory (scattered pages), so a plain
++ * pin_map is virtually contiguous but not physically ("not physically contiguous (page 1)" on Broadwell). The way out is
++ * the one Linux's own fbdev uses: pin the object into the GPU's CPU-visible aperture the way the display does, and map
++ * it through the aperture (i915_vma_pin_iomap). The aperture is a contiguous window of the GPU's PCI BAR, whatever
++ * pages sit behind it, so the check passes and the display scans out the same pages. If the aperture cannot be used,
++ * this falls back to pin_map (which then fails the contiguity check as before).
+  *
+  * UNTESTED: written from the source in this tree without building it or running it on hardware.
+  */
+ #include <linux/types.h>
+ #include <linux/errno.h>
+ #include <linux/err.h>
++#include <linux/mutex.h>
+ #include <linux/iosys-map.h>
+ #include <drm/drm_gem.h>
+ #include "i915_drv.h"
++#include "i915_vma.h"
+ #include "gem/i915_gem_object.h"
+ 
++/* a multiple of every linear scan-out alignment i915 asks for (128 KiB, 256 KiB), so the display's own pin keeps this binding */
++#define NMX_SCANOUT_ALIGN   (1024 * 1024)
++#define NMX_AP_MAX          8
++
++/* the objects mapped through the aperture, with the vma each one holds, so vunmap undoes the right thing */
++static struct {
++    struct drm_i915_gem_object *obj;
++    struct i915_vma *vma;
++} nmx_ap[NMX_AP_MAX];
++static DEFINE_MUTEX(nmx_ap_lock);
++
++static void nmx_unpin_display(struct drm_i915_gem_object *obj, struct i915_vma *vma)
++{
++    i915_gem_object_lock(obj, NULL);
++    i915_gem_object_unpin_from_display_plane(vma);
++    i915_gem_object_unlock(obj);
++}
++
++/* pin the object where the display will want it, in the mappable aperture, and map it there */
++static void __iomem *nmx_aperture_map(struct drm_i915_gem_object *obj, struct i915_vma **out)
++{
++    struct i915_gem_ww_ctx ww;
++    struct i915_vma *vma = NULL;
++    void __iomem *p;
++    int err;
++
++    i915_gem_ww_ctx_init(&ww, true);
++retry:
++    err = i915_gem_object_lock(obj, &ww);
++    if (!err) {
++        vma = i915_gem_object_pin_to_display_plane(obj, &ww, NMX_SCANOUT_ALIGN, NULL, PIN_MAPPABLE);
++        if (IS_ERR(vma))
++            err = (int)PTR_ERR(vma);
++    }
++    if (err == -EDEADLK) {
++        err = i915_gem_ww_ctx_backoff(&ww);
++        if (!err)
++            goto retry;
++    }
++    i915_gem_ww_ctx_fini(&ww);
++    if (err)
++        return IOMEM_ERR_PTR(err);
++
++    p = i915_vma_pin_iomap(vma);
++    if (IS_ERR(p)) {
++        nmx_unpin_display(obj, vma);
++        return p;
++    }
++    *out = vma;
++    return p;
++}
++
+ int nmx_i915_gem_vmap(struct drm_gem_object *gem, struct iosys_map *map)
+ {
+     struct drm_i915_gem_object *obj;
++    struct i915_vma *vma = NULL;
++    void __iomem *io;
+     void *p;
++    int i;
+ 
+     if (gem == NULL || map == NULL)
+         return -EINVAL;
+     obj = container_of(gem, struct drm_i915_gem_object, base);
++
++    io = nmx_aperture_map(obj, &vma);
++    if (!IS_ERR(io)) {
++        mutex_lock(&nmx_ap_lock);
++        for (i = 0; i < NMX_AP_MAX; i++)
++            if (nmx_ap[i].obj == NULL) {
++                nmx_ap[i].obj = obj;
++                nmx_ap[i].vma = vma;
++                break;
++            }
++        mutex_unlock(&nmx_ap_lock);
++        if (i < NMX_AP_MAX) {
++            drm_info(gem->dev, "scan-out buffer mapped through the GPU aperture\n");
++            iosys_map_set_vaddr_iomem(map, io);
++            return 0;
++        }
++        i915_vma_unpin_iomap(vma);                  /* no slot to remember it in: undo and fall back */
++        nmx_unpin_display(obj, vma);
++    } else {
++        drm_info(gem->dev, "the GPU aperture would not take the scan-out buffer (%d); using a plain mapping\n",
++                 (int)PTR_ERR(io));
++    }
++
+     p = i915_gem_object_pin_map_unlocked(obj, I915_MAP_WC);     /* scan-out: write-combined, as the Tile4 buffer */
+     if (IS_ERR(p))
+         p = i915_gem_object_pin_map_unlocked(obj, I915_MAP_WB);
+@@ -35,6 +121,26 @@
+ 
+ void nmx_i915_gem_vunmap(struct drm_gem_object *gem)
+ {
+-    if (gem != NULL)
+-        i915_gem_object_unpin_map(container_of(gem, struct drm_i915_gem_object, base));
++    struct drm_i915_gem_object *obj;
++    struct i915_vma *vma = NULL;
++    int i;
++
++    if (gem == NULL)
++        return;
++    obj = container_of(gem, struct drm_i915_gem_object, base);
++    mutex_lock(&nmx_ap_lock);
++    for (i = 0; i < NMX_AP_MAX; i++)
++        if (nmx_ap[i].obj == obj) {
++            vma = nmx_ap[i].vma;
++            nmx_ap[i].obj = NULL;
++            nmx_ap[i].vma = NULL;
++            break;
++        }
++    mutex_unlock(&nmx_ap_lock);
++    if (vma != NULL) {
++        i915_vma_unpin_iomap(vma);
++        nmx_unpin_display(obj, vma);
++        return;
++    }
++    i915_gem_object_unpin_map(obj);
+ }
